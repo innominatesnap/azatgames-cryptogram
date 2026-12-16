@@ -1,0 +1,149 @@
+name: Copilot Doorbell (Fujiashi)
+
+# Lightweight product-repo doorbell: copy this file to
+#   .github/workflows/copilot-doorbell.yml
+# on any non-client Azat product repo under innominatesnap.
+#
+# Runs purely on ubuntu-latest (no self-hosted runner needed on product repos).
+# When a PR, Issue, or Comment matches a Fujiashi / Copilot trigger, this dispatches
+# `fujiashi-doorbell` to innominatesnap/azattech-grokbots, where the Omarchy
+# self-hosted runner picks it up.
+#
+# Required Actions secret on the product repo:
+#   FUJIASHI_DISPATCH_TOKEN (or FANZHONGLI_DISPATCH_TOKEN) — fine-grained PAT with
+#   Contents: write on innominatesnap/azattech-grokbots (required by GitHub for
+#   repository_dispatch). All local agent doorbells can share the same PAT value.
+#
+# Runbook: innominatesnap/azattech-grokbots staff/setup/DOORBELL-COPILOT.md
+
+on:
+  issues:
+    types: [opened]
+  pull_request:
+    types: [opened]
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+
+permissions: {}
+
+jobs:
+  ring-fujiashi:
+    name: Forward Fujiashi (Copilot) trigger to vault hub
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check trigger and dispatch to azattech-grokbots
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          HUB_REPO: innominatesnap/azattech-grokbots
+          DISPATCH_TOKEN: ${{ secrets.FUJIASHI_DISPATCH_TOKEN || secrets.FANZHONGLI_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          payload="$(jq -c --arg event "$EVENT_NAME" --arg repo "$REPO" '
+            def lines($s): ($s // "") | split("\n") | map(sub("\r$"; ""));
+            def tag_re: "(fujiashi|fùjiàshǐ|fujia|fùjià|fjs|copilot|co-pilot|cpl|ghcp)";
+            def clean_host($h):
+              ($h // "" | ascii_downcase | sub("^host:"; "")) as $c
+              | if ($c | test("^[a-z0-9][a-z0-9._-]{0,62}$")) and $c != "copilot" and $c != "github"
+                then $c else "" end;
+
+            def find_host($text; $labels):
+              (lines($text) | map(
+                capture("^[\\s>*_-]*host[*_ ]*:\\s*(?<h>[a-z0-9][a-z0-9._-]*)\\s*$"; "i").h
+              ) | first // "") as $line_host
+              | ([$text | capture("(^|[\\s(\\[.,;:])@?(fujiashi|fùjiàshǐ|copilot)@(?<h>[a-z0-9][a-z0-9._-]*)($|[\\s)\\].:,;!?])"; "i").h] | first // "") as $at_host
+              | ($labels | map(select(startswith("host:")) | sub("^host:"; "")) | first // "") as $label_host
+              | (clean_host($line_host) | if . != "" then . else clean_host($at_host) end | if . != "" then . else clean_host($label_host) end);
+
+            def classify($text):
+              (lines($text)) as $ls
+              | if ($text | test("(^|[\\s(\\[.,;:])@?((fujiashi|fùjiàshǐ)@(copilot|github)|copilot@github)($|[\\s)\\].:,;!?])"; "i")) then "compound"
+                elif ($text | test("(^|[\\s(\\[.,;:])@?(fujiashi|fùjiàshǐ|copilot)@[a-z0-9][a-z0-9._-]*($|[\\s)\\].:,;!?])"; "i")) then "host-handle"
+                elif ($text | test("(^|[\\s(\\[.,;:])@" + tag_re + "($|[\\s)\\].:,;!?])"; "i")) then "at-mention"
+                elif ($ls | any(test("^[\\s>*_-]*" + tag_re + "[*_ ]*:"; "i"))) then "line-prefix"
+                else "none"
+                end;
+
+            (if $event == "issue_comment" or $event == "pull_request_review_comment" then .comment.body
+             elif $event == "pull_request_review" then .review.body
+             elif $event == "pull_request" then ((.pull_request.title // "") + "\n" + (.pull_request.body // ""))
+             elif $event == "issues" then ((.issue.title // "") + "\n" + (.issue.body // ""))
+             else "" end // "") as $text
+            | (if $event == "issue_comment" or $event == "pull_request_review_comment" then .comment.user
+               elif $event == "pull_request_review" then .review.user
+               elif $event == "pull_request" then .pull_request.user
+               elif $event == "issues" then .issue.user
+               else {login: "", type: ""} end) as $user
+            | (if $event == "issue_comment" or $event == "pull_request_review_comment" then (.comment.author_association // "")
+               elif $event == "pull_request_review" then (.review.author_association // "")
+               elif $event == "pull_request" then (.pull_request.author_association // "")
+               elif $event == "issues" then (.issue.author_association // "")
+               else "" end) as $assoc
+            | [((.issue.labels // .pull_request.labels // [])[] | .name)] as $labels
+            | (.issue.number // .pull_request.number // 0) as $num
+            | (($event == "pull_request") or ($event == "pull_request_review") or ($event == "pull_request_review_comment") or (.issue.pull_request != null)) as $is_pr
+            | (if $event == "issue_comment" or $event == "pull_request_review_comment" then .comment.html_url
+               elif $event == "pull_request_review" then .review.html_url
+               elif $event == "pull_request" then .pull_request.html_url
+               elif $event == "issues" then .issue.html_url
+               else "" end // "") as $url
+            | ($text | test("<!--\\s*azgb-fujiashi\\s*-->"; "i")) as $self_marker
+            | (($user.login // "") == "github-actions[bot]" or ($user.login // "") == "fujiashi[bot]" or ($user.login // "") == "copilot[bot]") as $self_actor
+            | (
+                ($assoc == "OWNER" or $assoc == "MEMBER" or $assoc == "COLLABORATOR")
+                or (($user.login // "") == "innominatesnap")
+                or (($user.type // "") == "Bot")
+              ) as $trusted
+            | classify($text) as $match
+            | find_host($text; $labels) as $host
+            | if ($match != "none" and ($self_marker | not) and ($self_actor | not) and $trusted and $num > 0) then
+                {
+                  event_type: "fujiashi-doorbell",
+                  client_payload: {
+                    repo: $repo,
+                    number: $num,
+                    is_pr: $is_pr,
+                    event_kind: $event,
+                    event_url: $url,
+                    actor: ($user.login // ""),
+                    match_kind: $match,
+                    host_target: $host
+                  }
+                }
+              else null end
+          ' "$GITHUB_EVENT_PATH")"
+
+          if [[ "$payload" == "null" ]]; then
+            echo "Not a Fujiashi (Copilot) doorbell event. Skipping."
+            exit 0
+          fi
+
+          if [[ -z "$DISPATCH_TOKEN" ]]; then
+            echo "::error::FUJIASHI_DISPATCH_TOKEN (or FANZHONGLI_DISPATCH_TOKEN) is not set on ${REPO}. Add a fine-grained PAT with Contents: write on ${HUB_REPO}."
+            exit 1
+          fi
+
+          http_code="$(
+            curl --silent --show-error --max-time 20 \
+              --output /tmp/dispatch-resp.txt \
+              --write-out '%{http_code}' \
+              --request POST \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${DISPATCH_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              --data "$payload" \
+              "https://api.github.com/repos/${HUB_REPO}/dispatches"
+          )"
+
+          if [[ "$http_code" != "204" ]]; then
+            echo "::error::Dispatch to ${HUB_REPO} failed with HTTP ${http_code}."
+            exit 1
+          fi
+
+          echo "Dispatched fujiashi-doorbell to ${HUB_REPO} (HTTP 204)."
